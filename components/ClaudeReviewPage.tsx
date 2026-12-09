@@ -2,13 +2,14 @@ import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { resolveImageUrl } from "../services/r2Service";
 import { ReviewVerdict } from "../types";
+import { ChartRange, DailyActivityChart, DailyCount } from "./DailyActivityChart";
 
 const PAGE_SIZE = 24;
 
 // 'pending_arbitration' is written by the server-side triage as a marker, not a
 // real verdict, so it is listed here alongside the four terminal verdicts.
 type FilterValue = ReviewVerdict | "pending_arbitration" | "unreviewed" | "";
-type TimelineMode = "day" | "week" | "month" | "all";
+type TimelineMode = "day" | "week" | "month" | "quarter" | "year" | "all";
 
 interface ReviewQuestion {
   question_id: string;
@@ -59,8 +60,13 @@ interface TimelinePeriod {
   exam_count: number;
 }
 
+interface DailyResponse {
+  days: DailyCount[];
+  undated: { solved: number; reviewed: number };
+}
+
 interface TimelineResponse {
-  mode: "day" | "week" | "month";
+  mode: "day" | "week" | "month" | "quarter" | "year";
   periods: TimelinePeriod[];
   summary: {
     total_solved: number;
@@ -109,6 +115,32 @@ const FILTERS: { value: FilterValue; label: string }[] = [
   { value: "unreviewed", label: "未分诊" },
 ];
 
+// 'all' lists every question instead of one period, so it has no unit.
+const MODES: { value: TimelineMode; icon: string; label: string }[] = [
+  { value: "day", icon: "📅", label: "按天查看" },
+  { value: "week", icon: "🗓️", label: "按周查看" },
+  { value: "month", icon: "📊", label: "按月查看" },
+  { value: "quarter", icon: "📈", label: "按季查看" },
+  { value: "year", icon: "📆", label: "按年查看" },
+  { value: "all", icon: "📋", label: "全部题目" },
+];
+
+const PERIOD_UNIT: Record<Exclude<TimelineMode, "all">, string> = {
+  day: "天",
+  week: "周",
+  month: "月",
+  quarter: "季",
+  year: "年",
+};
+
+const RECORD_TITLE: Record<Exclude<TimelineMode, "all">, string> = {
+  day: "每日任务完成记录",
+  week: "每周任务完成记录",
+  month: "每月任务完成记录",
+  quarter: "每季任务完成记录",
+  year: "每年任务完成记录",
+};
+
 /**
  * Format ISO datetime into Beijing time string (YYYY-MM-DD HH:mm)
  */
@@ -129,6 +161,11 @@ function formatBeijingDateTime(isoStr?: string | null): string {
   } catch {
     return "";
   }
+}
+
+/** Today's date in Beijing time, as YYYY-MM-DD. */
+function beijingToday(): string {
+  return new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 const VerdictBadge: React.FC<{ verdict: string | null }> = ({ verdict }) => {
@@ -154,8 +191,10 @@ const ProgressBar: React.FC<{ stats: Stats }> = ({ stats }) => {
   const remaining = total - solved;
   const daysLeft = Math.ceil(remaining / 30);
 
+  // Stretches to the height of the workload card beside it so the two end
+  // level: the verdict row pins to the bottom and the bar centres between.
   return (
-    <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
+    <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm h-full flex flex-col">
       <div className="flex items-baseline justify-between mb-3">
         <h2 className="text-sm font-semibold text-slate-700">
           核查总进度
@@ -166,30 +205,32 @@ const ProgressBar: React.FC<{ stats: Stats }> = ({ stats }) => {
         </span>
       </div>
 
-      <div className="relative h-3 bg-slate-100 rounded-full overflow-hidden">
-        <div
-          className="absolute inset-y-0 left-0 bg-indigo-200 transition-all"
-          style={{ width: `${solvedPct}%` }}
-        />
-        <div
-          className="absolute inset-y-0 left-0 bg-indigo-600 transition-all"
-          style={{ width: `${reviewedPct}%` }}
-        />
+      <div className="flex-1 flex flex-col justify-center">
+        <div className="relative h-3 bg-slate-100 rounded-full overflow-hidden">
+          <div
+            className="absolute inset-y-0 left-0 bg-indigo-200 transition-all"
+            style={{ width: `${solvedPct}%` }}
+          />
+          <div
+            className="absolute inset-y-0 left-0 bg-indigo-600 transition-all"
+            style={{ width: `${reviewedPct}%` }}
+          />
+        </div>
+
+        <div className="flex flex-wrap gap-x-6 gap-y-1 mt-3 text-xs text-slate-500">
+          <span>
+            <span className="inline-block w-2 h-2 rounded-full bg-indigo-200 mr-1.5 align-middle" />
+            已解答 {solved}
+          </span>
+          <span>
+            <span className="inline-block w-2 h-2 rounded-full bg-indigo-600 mr-1.5 align-middle" />
+            已核查 {reviewed}
+          </span>
+          <span>剩余 {remaining}，按每天 30 道约需 {daysLeft} 天</span>
+        </div>
       </div>
 
-      <div className="flex flex-wrap gap-x-6 gap-y-1 mt-3 text-xs text-slate-500">
-        <span>
-          <span className="inline-block w-2 h-2 rounded-full bg-indigo-200 mr-1.5 align-middle" />
-          已解答 {solved}
-        </span>
-        <span>
-          <span className="inline-block w-2 h-2 rounded-full bg-indigo-600 mr-1.5 align-middle" />
-          已核查 {reviewed}
-        </span>
-        <span>剩余 {remaining}，按每天 30 道约需 {daysLeft} 天</span>
-      </div>
-
-      <div className="flex flex-wrap gap-2 mt-4 pt-4 border-t border-slate-100">
+      <div className="flex flex-wrap gap-2 mt-4 pt-4 border-t border-slate-100 shrink-0">
         {stats.by_verdict
           .filter((v) => v.verdict !== "not_reviewed")
           .map((v) => (
@@ -206,8 +247,11 @@ const ProgressBar: React.FC<{ stats: Stats }> = ({ stats }) => {
 export const ClaudeReviewPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
 
-  // Mode: 'day' | 'week' | 'month' | 'all'
-  const mode = (searchParams.get("mode") || "day") as TimelineMode;
+  // Mode: 'day' | 'week' | 'month' | 'quarter' | 'year' | 'all'. Anything the
+  // tabs do not offer falls back to the day view, so the mode is always a key
+  // that PERIOD_UNIT and RECORD_TITLE can be indexed with.
+  const modeParam = searchParams.get("mode") || "day";
+  const mode = (MODES.some((m) => m.value === modeParam) ? modeParam : "day") as TimelineMode;
   const period = searchParams.get("period") || "";
   const verdict = (searchParams.get("verdict") || "") as FilterValue;
   const page = Math.max(parseInt(searchParams.get("page") || "1", 10) || 1, 1);
@@ -215,9 +259,12 @@ export const ClaudeReviewPage: React.FC = () => {
 
   const [stats, setStats] = useState<Stats | null>(null);
   const [timeline, setTimeline] = useState<TimelineResponse | null>(null);
+  const [daily, setDaily] = useState<DailyResponse | null>(null);
+  const [dailyFailed, setDailyFailed] = useState(false);
   const [questions, setQuestions] = useState<ReviewQuestion[]>([]);
   const [total, setTotal] = useState(0);
-  const [isLoadingTimeline, setIsLoadingTimeline] = useState(false);
+  // True from the first frame: a period mode always starts by fetching.
+  const [isLoadingTimeline, setIsLoadingTimeline] = useState(true);
   const [isLoadingQuestions, setIsLoadingQuestions] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -277,10 +324,23 @@ export const ClaudeReviewPage: React.FC = () => {
       .catch(() => {});
   }, []);
 
-  // 2. Fetch timeline when in day / week / month mode
+  // 1b. Fetch the per-day series once; the chart slices it by period.
+  useEffect(() => {
+    fetch("/api/claude-review/daily")
+      .then((r) => {
+        if (!r.ok) throw new Error("获取每日数据失败");
+        return r.json();
+      })
+      .then(setDaily)
+      .catch(() => setDailyFailed(true));
+  }, []);
+
+  // 2. Fetch timeline when in day / week / month / quarter / year mode
   useEffect(() => {
     if (mode === "all") {
+      // Nothing is held onto here, so the next period mode starts by loading.
       setTimeline(null);
+      setIsLoadingTimeline(true);
       return;
     }
 
@@ -352,6 +412,35 @@ export const ClaudeReviewPage: React.FC = () => {
     return { prevPeriodKey: prevKey, nextPeriodKey: nextKey };
   }, [timeline, period]);
 
+  // The chart covers the selected period, or every recorded day in 'all' mode.
+  const chartRange = useMemo<ChartRange>(() => {
+    if (dailyFailed) return { kind: "empty", message: "每日数据加载失败，请刷新重试" };
+    if (mode === "all") {
+      if (!daily) return { kind: "loading" };
+      const first = daily.days[0]?.date;
+      return first
+        ? { kind: "days", start: first, end: beijingToday() }
+        : { kind: "empty", message: "还没有带日期的记录" };
+    }
+    if (!activePeriod) {
+      // Still resolving, not empty: the fetch is out, or it has just come
+      // back and the first period is about to be auto-selected.
+      const resolving = isLoadingTimeline || (!period && (timeline?.periods.length ?? 0) > 0);
+      return resolving
+        ? { kind: "loading" }
+        : { kind: "empty", message: "该时段没有记录" };
+    }
+    if (!activePeriod.start_date || !activePeriod.end_date) {
+      return { kind: "empty", message: "该时段的题目未记录日期" };
+    }
+    return { kind: "days", start: activePeriod.start_date, end: activePeriod.end_date };
+  }, [mode, daily, dailyFailed, activePeriod, isLoadingTimeline, timeline, period]);
+
+  const handleSelectDay = useCallback(
+    (date: string) => updateUrlParams({ mode: "day", period: date, page: null }),
+    [updateUrlParams],
+  );
+
   const totalPages = Math.ceil(total / PAGE_SIZE);
 
   // Activity summary stats
@@ -369,7 +458,7 @@ export const ClaudeReviewPage: React.FC = () => {
             </span>
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Claude 独立解答后与 Gemini Pro 对账，按天、按周、按月随时追踪完成进度与题目明细
+            Claude 独立解答后与 Gemini Pro 对账，按天、按周、按月、按季、按年随时追踪完成进度与题目明细
           </p>
         </div>
         <Link
@@ -433,47 +522,20 @@ export const ClaudeReviewPage: React.FC = () => {
 
       {/* Main Dimension Switcher Tabs */}
       <div className="bg-white rounded-2xl border border-slate-200 p-2 mb-6 shadow-sm flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 p-1 bg-slate-100 rounded-xl">
-          <button
-            onClick={() => handleModeChange("day")}
-            className={`px-4 py-2 text-sm font-medium rounded-lg transition-all flex items-center gap-1.5 ${
-              mode === "day"
-                ? "bg-white text-indigo-600 shadow-sm font-semibold"
-                : "text-slate-600 hover:text-slate-900"
-            }`}
-          >
-            <span>📅</span> 按天查看
-          </button>
-          <button
-            onClick={() => handleModeChange("week")}
-            className={`px-4 py-2 text-sm font-medium rounded-lg transition-all flex items-center gap-1.5 ${
-              mode === "week"
-                ? "bg-white text-indigo-600 shadow-sm font-semibold"
-                : "text-slate-600 hover:text-slate-900"
-            }`}
-          >
-            <span>🗓️</span> 按周查看
-          </button>
-          <button
-            onClick={() => handleModeChange("month")}
-            className={`px-4 py-2 text-sm font-medium rounded-lg transition-all flex items-center gap-1.5 ${
-              mode === "month"
-                ? "bg-white text-indigo-600 shadow-sm font-semibold"
-                : "text-slate-600 hover:text-slate-900"
-            }`}
-          >
-            <span>📊</span> 按月查看
-          </button>
-          <button
-            onClick={() => handleModeChange("all")}
-            className={`px-4 py-2 text-sm font-medium rounded-lg transition-all flex items-center gap-1.5 ${
-              mode === "all"
-                ? "bg-white text-indigo-600 shadow-sm font-semibold"
-                : "text-slate-600 hover:text-slate-900"
-            }`}
-          >
-            <span>📋</span> 全部题目
-          </button>
+        <div className="flex items-center gap-1.5 p-1 bg-slate-100 rounded-xl max-w-full overflow-x-auto">
+          {MODES.map((m) => (
+            <button
+              key={m.value}
+              onClick={() => handleModeChange(m.value)}
+              className={`px-4 py-2 text-sm font-medium rounded-lg transition-all flex items-center gap-1.5 shrink-0 whitespace-nowrap ${
+                mode === m.value
+                  ? "bg-white text-indigo-600 shadow-sm font-semibold"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <span>{m.icon}</span> {m.label}
+            </button>
+          ))}
         </div>
 
         {/* Step through periods controls */}
@@ -486,7 +548,7 @@ export const ClaudeReviewPage: React.FC = () => {
               title="切换到上一期"
             >
               <span>◀</span>
-              <span>上一{mode === "day" ? "天" : mode === "week" ? "周" : "月"}</span>
+              <span>上一{PERIOD_UNIT[mode]}</span>
             </button>
 
             <select
@@ -507,7 +569,7 @@ export const ClaudeReviewPage: React.FC = () => {
               className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-600 disabled:opacity-40 disabled:cursor-not-allowed hover:border-indigo-300 transition-colors flex items-center gap-1"
               title="切换到下一期"
             >
-              <span>下一{mode === "day" ? "天" : mode === "week" ? "周" : "月"}</span>
+              <span>下一{PERIOD_UNIT[mode]}</span>
               <span>▶</span>
             </button>
           </div>
@@ -519,11 +581,7 @@ export const ClaudeReviewPage: React.FC = () => {
         <div className="mb-6">
           <div className="flex items-center justify-between mb-2.5 px-1">
             <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-              {mode === "day"
-                ? "每日任务完成记录"
-                : mode === "week"
-                ? "每周任务完成记录"
-                : "每月任务完成记录"}
+              {RECORD_TITLE[mode]}
               {timeline && (
                 <span className="ml-2 font-normal text-slate-400 lowercase">
                   (共 {timeline.periods.length} 个时段)
@@ -646,6 +704,14 @@ export const ClaudeReviewPage: React.FC = () => {
           )}
         </div>
       )}
+
+      {/* Daily solves and reviews across the selected period */}
+      <DailyActivityChart
+        range={chartRange}
+        days={daily?.days ?? null}
+        undated={daily?.undated ?? null}
+        onSelectDay={handleSelectDay}
+      />
 
       {/* Active Period / Filter Banner */}
       <div className="bg-white rounded-2xl border border-slate-200 p-4 mb-5 shadow-sm">

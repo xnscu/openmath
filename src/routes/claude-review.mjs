@@ -379,6 +379,48 @@ const TARGET_SET = `
   AND COALESCE(json_extract(pro_analysis, '$.difficulty'), 1) >= 3
 `;
 
+const TIMELINE_MODES = ['day', 'week', 'month', 'quarter', 'year'];
+
+// Monday of the week a Beijing-time timestamp falls in. 'weekday 0' rolls
+// forward to the coming Sunday (a no-op on a Sunday), so stepping back six
+// days from there lands on the Monday that opens the week.
+const weekStartOf = (t) => `date(${t}, 'weekday 0', '-6 days')`;
+
+const BEIJING_NOW = `datetime('now', '+8 hours')`;
+
+// The SQL that buckets a Beijing-time timestamp into a period key, one per
+// timeline mode: 'YYYY-MM-DD', the week's Monday, 'YYYY-MM', 'YYYY-Qn', 'YYYY'.
+// Weeks key on their Monday rather than on a week number, because a numbered
+// key splits the week that straddles New Year across two years.
+const PERIOD_KEY_SQL = {
+  day: (t) => `strftime('%Y-%m-%d', ${t})`,
+  week: weekStartOf,
+  month: (t) => `strftime('%Y-%m', ${t})`,
+  // strftime has no quarter code, so it is derived from the month: 1-3 -> Q1, 4-6 -> Q2, ...
+  quarter: (t) => `strftime('%Y', ${t}) || '-Q' || ((CAST(strftime('%m', ${t}) AS INTEGER) - 1) / 3 + 1)`,
+  year: (t) => `strftime('%Y', ${t})`,
+};
+
+const DAY_MS = 86_400_000;
+
+// Last calendar day of a month, as 'YYYY-MM-DD'. Day 0 of the next month.
+const lastDayOfMonth = (year, month) => {
+  const lastDay = new Date(Number(year), month, 0).getDate();
+  return `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+};
+
+// ISO 8601 week-year and week number of a Monday given as 'YYYY-MM-DD'. This
+// is the numbering calendars print: week 1 is the one holding 4 January, and a
+// week belongs to the year its Thursday falls in.
+const isoWeekOf = (monday) => {
+  const [y, m, d] = monday.split('-').map(Number);
+  const thursday = Date.UTC(y, m - 1, d + 3);
+  const year = new Date(thursday).getUTCFullYear();
+  const jan4 = Date.UTC(year, 0, 4);
+  const week1Monday = jan4 - ((new Date(jan4).getUTCDay() + 6) % 7) * DAY_MS;
+  return { year, week: Math.floor((thursday - week1Monday) / (7 * DAY_MS)) + 1 };
+};
+
 // GET /knowledge - The knowledge-point taxonomy, as plain text. The solve
 // routine fetches this so Claude tags questions from the same vocabulary Gemini
 // uses, making the two sides' tags comparable.
@@ -418,7 +460,7 @@ claudeReviewRoutes.get('/stats', async (c) => {
   const activity = await db.prepare(`
     SELECT
       SUM(CASE WHEN strftime('%Y-%m-%d', ${beijingTime}) = strftime('%Y-%m-%d', 'now', '+8 hours') THEN 1 ELSE 0 END) AS today_count,
-      SUM(CASE WHEN strftime('%Y-W%W', ${beijingTime}) = strftime('%Y-W%W', 'now', '+8 hours') THEN 1 ELSE 0 END) AS this_week_count,
+      SUM(CASE WHEN ${weekStartOf(beijingTime)} = ${weekStartOf(BEIJING_NOW)} THEN 1 ELSE 0 END) AS this_week_count,
       SUM(CASE WHEN strftime('%Y-%m', ${beijingTime}) = strftime('%Y-%m', 'now', '+8 hours') THEN 1 ELSE 0 END) AS this_month_count,
       COUNT(DISTINCT strftime('%Y-%m-%d', ${beijingTime})) AS active_days
     FROM questions q
@@ -442,34 +484,25 @@ claudeReviewRoutes.get('/stats', async (c) => {
   });
 });
 
-// GET /timeline - Task completion aggregation grouped by day, week, or month.
-// query: mode ('day' | 'week' | 'month', default 'day')
+// GET /timeline - Task completion aggregation grouped by day, week, month, quarter, or year.
+// query: mode ('day' | 'week' | 'month' | 'quarter' | 'year', default 'day')
 claudeReviewRoutes.get('/timeline', async (c) => {
   const db = c.env.DB;
   const mode = c.req.query('mode') || 'day';
 
-  if (!['day', 'week', 'month'].includes(mode)) {
-    return c.json({ error: 'mode must be one of day, week, month' }, 400);
+  if (!TIMELINE_MODES.includes(mode)) {
+    return c.json({ error: `mode must be one of ${TIMELINE_MODES.join(', ')}` }, 400);
   }
 
   const timeExpr = `COALESCE(json_extract(q.claude_review, '$.reviewed_at'), json_extract(q.claude_analysis, '$.solved_at'))`;
   const beijingTime = `datetime(${timeExpr}, '+8 hours')`;
 
-  let groupExpr;
-  let extraSelect = '';
+  const groupExpr = PERIOD_KEY_SQL[mode](beijingTime);
 
-  if (mode === 'day') {
-    groupExpr = `strftime('%Y-%m-%d', ${beijingTime})`;
-  } else if (mode === 'week') {
-    groupExpr = `strftime('%Y-W%W', ${beijingTime})`;
-    extraSelect = `,
-      date(${beijingTime}, 'weekday 0', '-6 days') AS week_start,
-      date(${beijingTime}, 'weekday 0') AS week_end
-    `;
-  } else {
-    // month
-    groupExpr = `strftime('%Y-%m', ${beijingTime})`;
-  }
+  // A week is keyed by its Monday, so only its Sunday still needs selecting.
+  const extraSelect = mode === 'week'
+    ? `date(${beijingTime}, 'weekday 0') AS week_end,`
+    : '';
 
   const query = `
     SELECT
@@ -496,7 +529,7 @@ claudeReviewRoutes.get('/timeline', async (c) => {
     SELECT
       COUNT(*) AS total_solved,
       SUM(CASE WHEN strftime('%Y-%m-%d', ${beijingTime}) = strftime('%Y-%m-%d', 'now', '+8 hours') THEN 1 ELSE 0 END) AS today_count,
-      SUM(CASE WHEN strftime('%Y-W%W', ${beijingTime}) = strftime('%Y-W%W', 'now', '+8 hours') THEN 1 ELSE 0 END) AS this_week_count,
+      SUM(CASE WHEN ${weekStartOf(beijingTime)} = ${weekStartOf(BEIJING_NOW)} THEN 1 ELSE 0 END) AS this_week_count,
       SUM(CASE WHEN strftime('%Y-%m', ${beijingTime}) = strftime('%Y-%m', 'now', '+8 hours') THEN 1 ELSE 0 END) AS this_month_count,
       COUNT(DISTINCT strftime('%Y-%m-%d', ${beijingTime})) AS active_days
     FROM questions q
@@ -521,24 +554,28 @@ claudeReviewRoutes.get('/timeline', async (c) => {
       startDate = row.period_key;
       endDate = row.period_key;
     } else if (mode === 'week') {
-      startDate = row.week_start;
+      startDate = row.period_key;
       endDate = row.week_end;
-      const parts = row.period_key.split('-W');
-      const year = parts[0];
-      const weekNum = parseInt(parts[1] || '0', 10);
-      const startParts = (row.week_start || '').split('-');
-      const endParts = (row.week_end || '').split('-');
-      const shortStart = startParts.length === 3 ? `${startParts[1]}/${startParts[2]}` : '';
-      const shortEnd = endParts.length === 3 ? `${endParts[1]}/${endParts[2]}` : '';
-      label = `${year}年第${weekNum}周 (${shortStart} ~ ${shortEnd})`;
+      const { year, week } = isoWeekOf(row.period_key);
+      const shortStart = startDate.slice(5).replace('-', '/');
+      const shortEnd = endDate.slice(5).replace('-', '/');
+      label = `${year}年第${week}周 (${shortStart} ~ ${shortEnd})`;
     } else if (mode === 'month') {
       const [year, month] = row.period_key.split('-');
       label = `${year}年${parseInt(month, 10)}月`;
       startDate = `${row.period_key}-01`;
-      const y = parseInt(year, 10);
-      const m = parseInt(month, 10);
-      const lastDay = new Date(y, m, 0).getDate();
-      endDate = `${row.period_key}-${String(lastDay).padStart(2, '0')}`;
+      endDate = lastDayOfMonth(year, parseInt(month, 10));
+    } else if (mode === 'quarter') {
+      // '2026-Q4' -> October through December
+      const [year, quarter] = row.period_key.split('-Q');
+      const firstMonth = (parseInt(quarter, 10) - 1) * 3 + 1;
+      label = `${year}年第${parseInt(quarter, 10)}季度`;
+      startDate = `${year}-${String(firstMonth).padStart(2, '0')}-01`;
+      endDate = lastDayOfMonth(year, firstMonth + 2);
+    } else if (mode === 'year') {
+      label = `${row.period_key}年`;
+      startDate = `${row.period_key}-01-01`;
+      endDate = `${row.period_key}-12-31`;
     }
 
     const examList = row.exam_names ? row.exam_names.split(',').filter(Boolean) : [];
@@ -575,6 +612,62 @@ claudeReviewRoutes.get('/timeline', async (c) => {
   });
 });
 
+// GET /daily - How many questions were solved and how many were reviewed on
+// each Beijing-time day, for a per-day chart.
+//
+// These are event counts rather than question counts: a question solved and
+// reviewed on the same day contributes to both, so the two add up to the day's
+// total work. Days without activity are absent; callers fill them in.
+claudeReviewRoutes.get('/daily', async (c) => {
+  const db = c.env.DB;
+
+  // Solves written before solved_at existed carry no date of their own. A
+  // review cannot precede its solve, so the review's timestamp stands in for
+  // it: an upper bound on when the solve happened, and exact whenever the two
+  // happened in the same run.
+  const solvedAt = `COALESCE(json_extract(claude_analysis, '$.solved_at'), json_extract(claude_review, '$.reviewed_at'))`;
+
+  const rows = await db.prepare(`
+    SELECT
+      day,
+      SUM(solved) AS solved,
+      SUM(reviewed) AS reviewed
+    FROM (
+      SELECT
+        date(${solvedAt}, '+8 hours') AS day,
+        1 AS solved,
+        0 AS reviewed
+      FROM questions
+      WHERE claude_analysis IS NOT NULL
+      UNION ALL
+      SELECT
+        date(json_extract(claude_review, '$.reviewed_at'), '+8 hours'),
+        0,
+        1
+      FROM questions
+      WHERE claude_review IS NOT NULL
+    )
+    WHERE day IS NOT NULL
+    GROUP BY day
+    ORDER BY day
+  `).all();
+
+  // What no day can account for: a solve with no timestamp behind it at all,
+  // or a review without one. The first is the timeline's 'undated' bucket.
+  const undated = await db.prepare(`
+    SELECT
+      SUM(CASE WHEN date(${solvedAt}, '+8 hours') IS NULL THEN 1 ELSE 0 END) AS solved,
+      SUM(CASE WHEN claude_review IS NOT NULL AND date(json_extract(claude_review, '$.reviewed_at'), '+8 hours') IS NULL THEN 1 ELSE 0 END) AS reviewed
+    FROM questions
+    WHERE claude_analysis IS NOT NULL
+  `).first();
+
+  return c.json({
+    days: rows.results.map((r) => ({ date: r.day, solved: r.solved, reviewed: r.reviewed })),
+    undated: { solved: undated?.solved || 0, reviewed: undated?.reviewed || 0 },
+  });
+});
+
 // GET /questions - Paged list of everything Claude has solved.
 // query: verdict, mode, period, start_date, end_date, limit, offset
 claudeReviewRoutes.get('/questions', async (c) => {
@@ -604,19 +697,15 @@ claudeReviewRoutes.get('/questions', async (c) => {
   const startDate = c.req.query('start_date');
   const endDate = c.req.query('end_date');
 
+  // Same test that puts a row in the timeline's 'undated' bucket: a timestamp
+  // that cannot be parsed counts as missing too.
   if (period === 'undated') {
-    filters.push(`${timeExpr} IS NULL`);
+    filters.push(`${beijingTime} IS NULL`);
   } else if (startDate && endDate) {
     filters.push(`date(${beijingTime}) >= ? AND date(${beijingTime}) <= ?`);
     params.push(startDate, endDate);
-  } else if (mode === 'day' && period) {
-    filters.push(`strftime('%Y-%m-%d', ${beijingTime}) = ?`);
-    params.push(period);
-  } else if (mode === 'week' && period) {
-    filters.push(`strftime('%Y-W%W', ${beijingTime}) = ?`);
-    params.push(period);
-  } else if (mode === 'month' && period) {
-    filters.push(`strftime('%Y-%m', ${beijingTime}) = ?`);
+  } else if (TIMELINE_MODES.includes(mode) && period) {
+    filters.push(`${PERIOD_KEY_SQL[mode](beijingTime)} = ?`);
     params.push(period);
   } else if (period && period.match(/^\d{4}-\d{2}-\d{2}$/)) {
     filters.push(`strftime('%Y-%m-%d', ${beijingTime}) = ?`);

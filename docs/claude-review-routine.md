@@ -29,7 +29,8 @@ PUT  /analysis   { exam_id, question_id, claude_analysis, final_answers: string[
 POST /triage     { gemini_answers: { "exam_id:question_id": string[] } }
 PUT  /review     { exam_id, question_id, claude_review }
 GET  /stats
-GET  /timeline   { mode: 'day'|'week'|'month' }
+GET  /timeline   { mode: 'day'|'week'|'month'|'quarter'|'year' }
+GET  /daily      每天的解答数与核查数，按北京时间
 ```
 
 题目图片：`data_url` 是 SHA-256 hash，从 `https://openmath.toreal.site/api/r2/<hash>` 取。
